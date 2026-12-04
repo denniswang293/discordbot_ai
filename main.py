@@ -239,9 +239,8 @@ async def on_message(message):
     await bot.process_commands(message)
 
 async def load_extensions():
-    helper_modules = {'calendar_parser', 'calendar_database', 'calendar_service'}
     for file in os.listdir('./ccpt/cmd'):
-        if file.endswith('.py') and file != '__init__.py' and file[:-3] not in helper_modules:
+        if file.endswith('.py') and file != '__init__.py' and not file.startswith('test_'):
             await bot.load_extension(f'ccpt.cmd.{file[:-3]}')
 
 async def main():
