@@ -108,7 +108,7 @@ class ChatMemory:
 async def ollama_reply(model: str, history: list[dict[str, str]],
                        question: str) -> str | None:
     """Get a short reply from the local Ollama chat service."""
-    check_question(question)
+    check_question(question, history)
     persona = os.getenv("OLLAMA_SYSTEM_PROMPT", "")
     system_prompt = f"{persona}\n\n{CHAT_BOUNDARY}" if persona.strip() else CHAT_BOUNDARY
     messages = [{"role": "system", "content": system_prompt}]
