@@ -2770,4 +2770,4 @@ test = ["pytest (>=8.1,<9.0)", "pytest-rerunfailures (>=14.0,<15.0)"]
 [metadata]
 lock-version = "2.0"
 python-versions = ">=3.10.0,<3.11"
-content-hash = "853e7840c340013360abe2ddefa19186a732fd756d84f18dc6923973c6db80b1"
+content-hash = "91afa2219ece1c6fb0a77ad81477c5ad5274e86ffa4daa093810bb64264b648d"

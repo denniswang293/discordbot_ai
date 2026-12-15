@@ -10,6 +10,8 @@ import time
 
 import aiohttp
 
+from .chat_guard import CHAT_BOUNDARY, check_answer, check_question
+
 
 _replies_cache: dict[str, tuple[str, ...]] | None = None
 
@@ -106,10 +108,10 @@ class ChatMemory:
 async def ollama_reply(model: str, history: list[dict[str, str]],
                        question: str) -> str | None:
     """Get a short reply from the local Ollama chat service."""
-    system_prompt = os.getenv("OLLAMA_SYSTEM_PROMPT", "")
-    messages = []
-    if system_prompt.strip():
-        messages.append({"role": "system", "content": system_prompt})
+    check_question(question)
+    persona = os.getenv("OLLAMA_SYSTEM_PROMPT", "")
+    system_prompt = f"{persona}\n\n{CHAT_BOUNDARY}" if persona.strip() else CHAT_BOUNDARY
+    messages = [{"role": "system", "content": system_prompt}]
     messages.extend(history)
     messages.append({"role": "user", "content": question})
     payload = {
@@ -136,6 +138,7 @@ async def ollama_reply(model: str, history: list[dict[str, str]],
                 body = await response.json()
         content = body.get("message", {}).get("content")
         if isinstance(content, str) and content.strip():
+            check_answer(content, system_prompt)
             return content.strip()[:100]
         logging.warning("Ollama chat returned an invalid result")
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, AttributeError) as exc:

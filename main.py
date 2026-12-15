@@ -11,6 +11,7 @@ import urllib.request as req
 from dotenv import load_dotenv
 from typing import Optional 
 from ccpt.chat import ChatMemory, fallback_reply, local_reply, ollama_reply
+from ccpt.chat_guard import PromptDisclosureBlocked
 from ccpt.chat_log import format_chat_log
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -268,11 +269,14 @@ async def handle_chat(message: discord.Message) -> bool:
             answer = local_reply(text)
             if answer is None and CHAT_AI_ENABLED:
                 history = chat_memory.history(key)
-                answer = await ollama_reply(OLLAMA_MODEL, history, text)
-                if not answer:
-                    answer = "我暫時連不上 AI，晚點再問我一次好嗎？"
+                try:
+                    answer = await ollama_reply(OLLAMA_MODEL, history, text)
+                except PromptDisclosureBlocked:
+                    answer = "這是本喵的秘密，才不告訴你喵！"
                 else:
-                    remember = True
+                    remember = bool(answer)
+                    if not answer:
+                        answer = "我暫時連不上 AI，晚點再問我一次好嗎？"
             elif answer is None:
                 answer = fallback_reply()
             else:
@@ -313,7 +317,11 @@ async def maybe_random_chat(message: discord.Message) -> bool:
         if answer is None:
             history = chat_memory.history(key)
             cue = f"請像群組聊天一樣自然接話，簡短回應即可。使用者說：{text}"
-            answer = await ollama_reply(OLLAMA_MODEL, history, cue)
+            try:
+                answer = await ollama_reply(OLLAMA_MODEL, history, cue)
+            except PromptDisclosureBlocked:
+                # Skip unsolicited replies, including the duplicate-message echo.
+                return True
         if not answer:
             return False
 
