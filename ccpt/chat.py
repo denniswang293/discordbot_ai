@@ -120,7 +120,14 @@ async def ollama_reply(model: str, history: list[dict[str, str]],
         "stream": False,
         "think": False,
         "keep_alive": "5m",
-        "options": {"num_ctx": 4096, "num_predict": 160},
+        "options": {
+        "num_ctx": 4096,
+        "num_predict": 128,
+        "temperature": 0.8,
+        "top_p": 0.8,
+        "top_k": 20,
+        "repeat_penalty": 1.1
+        },
     }
     try:
         # The first GPU warm-up can take over a minute on Windows.
