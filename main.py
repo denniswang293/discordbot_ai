@@ -48,6 +48,7 @@ bot = commands.Bot(command_prefix="ai-", intents=intents)
 last_message_by_channel: dict[int, str] = {}
 repeat_cooldown_by_channel: dict[int, float] = {}
 REPEAT_COOLDOWN_SECONDS = 10 * 60
+RANDOM_CHAT_CHANCE = 0.02
 
 with open(JSON_DIR / "data.json", "r", encoding="utf8") as file:
     dict_data = json.loads(file.read())
@@ -286,12 +287,53 @@ async def handle_chat(message: discord.Message) -> bool:
     return True
 
 
+async def maybe_random_chat(message: discord.Message) -> bool:
+    if (
+        not CHAT_AI_ENABLED
+        or message.guild is None
+        or message.webhook_id is not None
+        or message.type not in (discord.MessageType.default, discord.MessageType.reply)
+        or not message.content.strip()
+        or len(message.content) > 1000
+        or message.content.startswith("ai-")
+    ):
+        return False
+    if random.random() >= RANDOM_CHAT_CHANCE:
+        return False
+
+    user_id = message.author.id
+    if user_id in chat_pending or chat_cooldown.update_rate_limit(message, time.monotonic()):
+        return False
+
+    text = message.content.strip()
+    key = (message.channel.id, user_id)
+    chat_pending.add(user_id)
+    try:
+        answer = local_reply(text)
+        if answer is None:
+            history = chat_memory.history(key)
+            cue = f"請像群組聊天一樣自然接話，簡短回應即可。使用者說：{text}"
+            answer = await ollama_reply(OLLAMA_MODEL, history, cue)
+        if not answer:
+            return False
+
+        await message.reply(answer, allowed_mentions=discord.AllowedMentions.none())
+        chat_memory.remember(key, text, answer)
+    finally:
+        chat_pending.discard(user_id)
+    await sync_chat_log(message, text, answer)
+    return True
+
+
 @bot.event
 async def on_message(message):
     if message.author.bot:
         return
 
     if await handle_chat(message):
+        return
+
+    if await maybe_random_chat(message):
         return
 
     if message.content:

@@ -2,16 +2,16 @@
 
 import asyncio
 from collections import OrderedDict
+import json
 import logging
+import os
 import random
 import time
 
 import aiohttp
 
 
-_REPLIES: dict[str, tuple[str, ...]] = {
-    "good night": ("晚安，祝你好夢～", "該休息啦，晚安！"),
-}
+_replies_cache: dict[str, tuple[str, ...]] | None = None
 
 _TRAILING_PUNCTUATION = " \t\r\n.,!?，。！？、～~…：:；;" + "\"'「」『』()（）"
 
@@ -21,12 +21,41 @@ def _phrase_key(text: str) -> str:
     return " ".join(text.rstrip(_TRAILING_PUNCTUATION).split())
 
 
+def _configured_replies() -> dict[str, tuple[str, ...]]:
+    """Load phrase replies once, on first use after application startup."""
+    global _replies_cache
+    if _replies_cache is not None:
+        return _replies_cache
+
+    _replies_cache = {}
+    raw = os.getenv("CHAT_REPLIES", "")
+    if not raw.strip():
+        return _replies_cache
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        logging.warning("CHAT_REPLIES is invalid JSON; ignoring malformed settings")
+        return _replies_cache
+    if not isinstance(value, dict):
+        logging.warning("CHAT_REPLIES must be a JSON object; ignoring malformed settings")
+        return _replies_cache
+
+    for phrase, replies in value.items():
+        if (not isinstance(phrase, str) or not _phrase_key(phrase)
+                or not isinstance(replies, list) or not replies
+                or any(not isinstance(reply, str) or not reply.strip() for reply in replies)):
+            logging.warning("CHAT_REPLIES contains a malformed entry; ignoring that entry")
+            continue
+        _replies_cache[_phrase_key(phrase)] = tuple(reply.strip() for reply in replies)
+    return _replies_cache
+
+
 def local_reply(text: str) -> str | None:
     """Return a canned reply for a complete short phrase, else None."""
     key = _phrase_key(text)
     if not key:
         return random.choice(("嗯？我在～", "有事找我嗎？", "收到你的 ping 啦！"))
-    replies = _REPLIES.get(key)
+    replies = _configured_replies().get(key)
     return random.choice(replies) if replies else None
 
 
@@ -77,23 +106,15 @@ class ChatMemory:
 async def ollama_reply(model: str, history: list[dict[str, str]],
                        question: str) -> str | None:
     """Get a short reply from the local Ollama chat service."""
+    system_prompt = os.getenv("OLLAMA_SYSTEM_PROMPT", "")
+    messages = []
+    if system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt})
+    messages.extend(history)
+    messages.append({"role": "user", "content": question})
     payload = {
         "model": model,
-        "messages": [
-            {
-                "role": "system",
-"content": (
-    "你叫人工智障，是一隻傲嬌的貓娘。"
-    "個性高傲、嘴硬、容易害羞，但其實很關心別人。"
-    "偶爾在句尾加上喵，喜歡吃魚和睡覺。"
-    "被稱讚時會害羞，被惹怒時會炸毛。"
-    "使用繁體中文，每次回覆不超過40字。"
-    "不要使用客服語氣，不要標記使用者。"
-),
-            },
-            *history,
-            {"role": "user", "content": question},
-        ],
+        "messages": messages,
         "stream": False,
         "think": False,
         "keep_alive": "5m",
