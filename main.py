@@ -1,5 +1,7 @@
+import logging
 import os, time
 from pathlib import Path
+import aiohttp
 import discord
 from discord.ext import commands
 import json, asyncio, random
@@ -8,10 +10,25 @@ import datetime
 import urllib.request as req
 from dotenv import load_dotenv
 from typing import Optional 
+from ccpt.chat import ChatMemory, fallback_reply, local_reply, ollama_reply
+from ccpt.chat_log import format_chat_log
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 JSON_DIR = PROJECT_ROOT / "data" / "json"
 load_dotenv(PROJECT_ROOT / ".env")
+
+CHAT_LOG_GUILD_ID = 822758670919663646
+CHAT_LOG_CHANNEL_ID = 926014780962111509
+CHAT_AI_ENABLED = os.getenv("CHAT_AI_ENABLED", "").strip().lower() == "true"
+if CHAT_AI_ENABLED:
+    OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct").strip()
+    if not OLLAMA_MODEL or "cloud" in OLLAMA_MODEL.lower():
+        print("請設定本機 OLLAMA_MODEL，暫時使用語錄回覆。")
+        CHAT_AI_ENABLED = False
+
+chat_memory = ChatMemory()
+chat_cooldown = commands.CooldownMapping.from_cooldown(1, 5, commands.BucketType.user)
+chat_pending: set[int] = set()
 
 
 async def get(n):
@@ -44,9 +61,9 @@ async def generate(param_topic, param_min_length):
     min_length = 0
     param_min_length = int(param_min_length)
 
-    list_famous = dict_data['famous']
+    list_famous = dict_data['famous'].copy()
     random.shuffle(list_famous)
-    list_bullshit = dict_data['bullshit']
+    list_bullshit = dict_data['bullshit'].copy()
     random.shuffle(list_bullshit)     
 
     # 生成文字資料
@@ -84,7 +101,7 @@ async def generate(param_topic, param_min_length):
         min_length = len(str_gen)
 
     if param_topic not in str_gen:
-        return await generate(param_topic, param_min_length)
+        return f"說到{param_topic}，{str_gen}"
     
     # 回傳結果
     return str_gen
@@ -200,9 +217,81 @@ async def test(ctx, channel: Optional[discord.TextChannel], *, msg: commands.cle
     channelog = bot.get_channel(926014780962111509)
     await channelog.send(f"say:{ctx.message.author.name}-{msg}")
 
+
+async def sync_chat_log(message: discord.Message, question: str, answer: str) -> None:
+    """Mirror only completed bot conversations to the configured guild and channel."""
+    try:
+        channel = bot.get_channel(CHAT_LOG_CHANNEL_ID)
+        if channel is None:
+            channel = await bot.fetch_channel(CHAT_LOG_CHANNEL_ID)
+        if (getattr(getattr(channel, "guild", None), "id", None) != CHAT_LOG_GUILD_ID
+                or channel.id != CHAT_LOG_CHANNEL_ID or not hasattr(channel, "send")):
+            logging.warning("聊天紀錄目的地不符，已略過訊息 %s", message.id)
+            return
+        await channel.send(**format_chat_log(message, question, answer))
+    except (discord.DiscordException, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+        logging.warning("無法同步訊息 %s 至頻道 %s (%s)",
+                        message.id, CHAT_LOG_CHANNEL_ID, type(exc).__name__)
+
+
+async def handle_chat(message: discord.Message) -> bool:
+    if message.content.startswith("ai-"):
+        return False
+
+    me = bot.user
+    if me is None:
+        return False
+    tags = (f"<@{me.id}>", f"<@!{me.id}>")
+    mentioned = me in message.mentions and any(tag in message.content for tag in tags)
+    referenced = getattr(message.reference, "resolved", None)
+    is_reply = message.type == discord.MessageType.reply and getattr(referenced, "author", None) == me
+    if not (mentioned or is_reply):
+        return False
+
+    # Consume repeated pings here so they cannot also trigger the channel echo.
+    user_id = message.author.id
+    if user_id in chat_pending or chat_cooldown.update_rate_limit(message, time.monotonic()):
+        return True
+
+    text = message.content.replace(tags[0], "").replace(tags[1], "").strip()
+    key = (message.channel.id, user_id)
+    chat_pending.add(user_id)
+    try:
+        remember = False
+        if text == "幹話":
+            topics = (await get(0))["topic"]
+            answer = await generate(random.choice(topics), random.randint(10, 100))
+        elif len(text) > 1000:
+            answer = "訊息有點長，幫我縮到 1000 字以內好嗎？"
+        else:
+            answer = local_reply(text)
+            if answer is None and CHAT_AI_ENABLED:
+                history = chat_memory.history(key)
+                answer = await ollama_reply(OLLAMA_MODEL, history, text)
+                if not answer:
+                    answer = "我暫時連不上 AI，晚點再問我一次好嗎？"
+                else:
+                    remember = True
+            elif answer is None:
+                answer = fallback_reply()
+            else:
+                remember = bool(CHAT_AI_ENABLED and text)
+
+        await message.reply(answer, allowed_mentions=discord.AllowedMentions.none())
+        if remember:
+            chat_memory.remember(key, text, answer)
+    finally:
+        chat_pending.discard(user_id)
+    await sync_chat_log(message, text, answer)
+    return True
+
+
 @bot.event
 async def on_message(message):
     if message.author.bot:
+        return
+
+    if await handle_chat(message):
         return
 
     if message.content:
@@ -223,19 +312,6 @@ async def on_message(message):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
 
-    if message.channel.id == 1228204874429235290:
-        mentioned = bot.user.mentioned_in(message)
-        is_reply_to_me = False
-        if message.reference and message.reference.resolved:
-            if message.reference.resolved.author == bot.user:
-                is_reply_to_me = True
-        if mentioned or is_reply_to_me:
-            AA=await get(0)
-            A=random.choice(AA["topic"])
-            B=random.randint(10, 100)
-            data = await generate(A,B)
-            await message.reply(data)
-            return  
     await bot.process_commands(message)
 
 async def load_extensions():

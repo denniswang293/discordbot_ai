@@ -5,14 +5,18 @@ from unittest.mock import patch
 
 import pandas as pd
 
+from ccpt.google_finance import parse_quote
 from ccpt.cmd.turtle_0050 import (
     MarketDataError,
     backtest,
+    chart_bytes,
     completed_bars,
     dedupe_condition,
     due_report_slot,
     evaluate_signal,
     is_taiwan_trading_day,
+    _fetch_daily_history,
+    _build_market_snapshot,
 )
 
 
@@ -48,6 +52,55 @@ class Turtle0050Tests(unittest.TestCase):
         signal = {"type": "S2", "system": "S2", "price": 103, "reason": "breakout"}
         self.assertIsNone(dedupe_condition(state, {"type": "STALE"}, dt.date(2026, 1, 1)))
         self.assertEqual(state, {})
+
+    def test_google_quote_preserves_timestamp_and_blocks_mismatched_basis(self):
+        now = dt.datetime(2026, 12, 8, 12, 36, tzinfo=ZoneInfo("Asia/Taipei"))
+        stats = "".join(
+            f'<div class="KxsRFb"><div class="SwQK7">{label}</div><div class="dO6ijd">{value}</div></div>'
+            for label, value in (("Open", "NT$90.40"), ("High", "NT$92.05"),
+                                 ("Low", "NT$90.00"), ("Volume", "108.59M"))
+        )
+        html = (
+            '<div class="zhtAvb"><span jsname="Pdsbrc">NT$91.15</span>'
+            '<span jsname="xnruHf">-0.50</span>'
+            '<div class="jZZ2de">Dec 8, 12:32:54&#8239;PM GMT+8 · TWD</div></div>'
+            + stats
+        )
+        quote = parse_quote(html, now)
+        self.assertEqual(quote["quote_time"], now.replace(minute=32, second=54))
+        self.assertAlmostEqual(quote["previous_close"], 91.65)
+        self.assertEqual(quote["volume"], 108_590_000)
+        bars = flat_bars()
+        bars.index = pd.bdate_range(end="2026-12-07", periods=len(bars))
+        snapshot = _build_market_snapshot(quote, bars, now)
+        self.assertTrue(snapshot["quote_fresh"])
+        self.assertFalse(snapshot["basis_matches"])
+        self.assertFalse(_build_market_snapshot(quote, bars, now + dt.timedelta(minutes=15))["quote_fresh"])
+
+    def test_daily_history_falls_back_to_shorter_range(self):
+        class FakeTicker:
+            calls = []
+
+            def history(self, **kwargs):
+                self.calls.append(kwargs["period"])
+                if kwargs["period"] == "5y":
+                    return pd.DataFrame()
+                return flat_bars(80)
+
+        ticker = FakeTicker()
+        result = _fetch_daily_history(ticker)
+        self.assertEqual(ticker.calls, ["5y", "2y"])
+        self.assertEqual(len(result), 80)
+
+    def test_chart_marks_latest_quote_separately_from_completed_bars(self):
+        bars = flat_bars(60)
+        snapshot = {
+            "price": 102.5,
+            "quote_time": dt.datetime(2026, 12, 7, 9, 10, tzinfo=ZoneInfo("Asia/Taipei")),
+            "quote_fresh": False,
+        }
+        output = chart_bytes(bars, live_snapshot=snapshot)
+        self.assertTrue(output.getvalue().startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_completed_bars_drops_today_and_checks_freshness(self):
         now = dt.datetime.now(ZoneInfo("Asia/Taipei"))

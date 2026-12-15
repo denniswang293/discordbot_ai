@@ -9,7 +9,9 @@ import datetime as dt
 import io
 import json
 import logging
+import math
 import os
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -23,6 +25,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 from discord.ext import commands, tasks
 
+from ccpt.google_finance import fetch_quote
+
 log = logging.getLogger(__name__)
 TZ = ZoneInfo("Asia/Taipei")
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,8 +38,14 @@ FEE_RATE = 0.001425
 TAX_RATE = 0.001
 SLIPPAGE_RATE = 0.0005
 FRESH_DAILY_DAYS = 5
-QUOTE_MAX_AGE_MINUTES = 5
+QUOTE_MAX_AGE_MINUTES = 10
+DAILY_CACHE_SECONDS = 30 * 60
+MARKET_CLOSE = dt.time(13, 30)
 REPORT_SLOTS = {(9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (13, 35)}
+_daily_cache_lock = threading.Lock()
+_daily_cache_frame: pd.DataFrame | None = None
+_daily_cache_time = 0.0
+_daily_cache_session = None
 
 
 class MarketDataError(RuntimeError):
@@ -55,22 +65,48 @@ def _frame_from_download(frame: pd.DataFrame) -> pd.DataFrame:
     return frame[~frame.index.duplicated(keep="last")].sort_index()
 
 
-def download_history() -> pd.DataFrame:
-    """Blocking Yahoo daily history; auto_adjust makes split/dividend basis consistent."""
-    import yfinance as yf
-
-    for attempt in range(3):
+def _fetch_daily_history(ticker) -> pd.DataFrame:
+    """Try progressively shorter Yahoo daily ranges when a long-range query is empty."""
+    last_error = None
+    for period in ("5y", "2y", "1y"):
         try:
-            frame = yf.download("0050.TW", period="5y", interval="1d", auto_adjust=True,
-                                actions=False, progress=False, threads=False, timeout=12)
+            frame = ticker.history(period=period, interval="1d", auto_adjust=True,
+                                   actions=False, timeout=8)
             frame = _frame_from_download(frame)
-            return frame[["open", "high", "low", "close", "volume"]].dropna(subset=["close"])
+            frame = frame[["open", "high", "low", "close", "volume"]].dropna(subset=["close"])
+            if len(frame) < 55:
+                raise MarketDataError(f"Yahoo {period} 日線不足 55 個交易日")
+            if period != "5y":
+                log.warning("0050 Yahoo 5y 日線不可用，已改用 %s 日線", period)
+            return frame
         except Exception as exc:
-            log.warning("0050 daily Yahoo attempt %d failed: %s", attempt + 1, exc)
-            if attempt == 2:
-                raise MarketDataError("0050 歷史日線暫時無法取得") from exc
-            time.sleep(0.5 * (attempt + 1))
-    raise MarketDataError("0050 歷史日線暫時無法取得")
+            last_error = exc
+            log.warning("0050 Yahoo %s 日線不可用: %s", period, exc)
+    raise MarketDataError("0050 歷史日線暫時無法取得") from last_error
+
+
+def _cached_daily_history(ticker, asof: dt.datetime) -> pd.DataFrame:
+    """Limit repeated long-range daily requests during the five-minute monitor."""
+    global _daily_cache_frame, _daily_cache_time, _daily_cache_session
+    session = (asof.date(), asof.time() >= MARKET_CLOSE)
+    cache_seconds = 60 if session[1] else DAILY_CACHE_SECONDS
+    with _daily_cache_lock:
+        now = time.monotonic()
+        if (_daily_cache_frame is not None
+                and _daily_cache_session == session
+                and now - _daily_cache_time < cache_seconds):
+            return _daily_cache_frame.copy()
+        frame = _fetch_daily_history(ticker)
+        _daily_cache_frame = frame.copy()
+        _daily_cache_time = time.monotonic()
+        _daily_cache_session = session
+        return frame
+
+
+def download_history() -> pd.DataFrame:
+    """Fetch daily history; auto_adjust keeps split/dividend basis consistent."""
+    import yfinance as yf
+    return _fetch_daily_history(yf.Ticker("0050.TW"))
 
 
 def completed_bars(frame: pd.DataFrame, now: dt.datetime | None = None) -> pd.DataFrame:
@@ -83,71 +119,43 @@ def completed_bars(frame: pd.DataFrame, now: dt.datetime | None = None) -> pd.Da
     return bars
 
 
-def _local_datetime(value) -> dt.datetime:
-    stamp = pd.Timestamp(value)
-    if stamp.tzinfo is None:
-        # Yahoo intraday bars are exchange-local timestamps; index is normally TZ aware.
-        stamp = stamp.tz_localize(TZ)
-    return stamp.to_pydatetime().astimezone(TZ)
-
-
 def fetch_market_snapshot() -> dict:
-    """Fetch adjusted daily history and the latest Yahoo 1-minute quote off-loop."""
+    """Combine Google's quote with completed, adjusted Yahoo daily candles."""
     import yfinance as yf
 
-    last_error = None
-    for attempt in range(3):
-        try:
-            ticker = yf.Ticker("0050.TW")
-            daily = _frame_from_download(ticker.history(period="5y", interval="1d", auto_adjust=True,
-                                                        actions=False, timeout=12))
-            minute = ticker.history(period="1d", interval="1m", auto_adjust=True, actions=False,
-                                    timeout=12)
-            if minute is None or minute.empty:
-                raise MarketDataError("Yahoo Finance 沒有回傳即時分鐘線")
-            if isinstance(minute.columns, pd.MultiIndex):
-                minute.columns = minute.columns.get_level_values(0)
-            minute = minute.rename(columns=str.lower).dropna(subset=["close"])
-            quote_time = _local_datetime(minute.index[-1])
-            quote = minute.iloc[-1]
-            bars = daily[["open", "high", "low", "close", "volume"]].dropna(subset=["close"])
-            completed = completed_bars(bars)
-            today = dt.datetime.now(TZ).date()
-            today_rows = bars.loc[[index.date() == today for index in bars.index]]
-            if not today_rows.empty:
-                daily_row = today_rows.iloc[-1]
-                day_open, day_high, day_low, day_volume = map(float, (
-                    daily_row.open, daily_row.high, daily_row.low, daily_row.volume))
-            else:
-                intraday_today = minute.loc[[_local_datetime(index).date() == today for index in minute.index]]
-                if not intraday_today.empty:
-                    day_open = float(intraday_today.open.iloc[0])
-                    day_high = float(intraday_today.high.max())
-                    day_low = float(intraday_today.low.min())
-                    day_volume = float(intraday_today.volume.sum())
-                else:
-                    daily_row = completed.iloc[-1]
-                    day_open, day_high, day_low, day_volume = map(float, (
-                        daily_row.open, daily_row.high, daily_row.low, daily_row.volume))
-            prev_close = float(completed.close.iloc[-1])
-            price = float(quote.close)
-            now = dt.datetime.now(TZ)
-            age = (now - quote_time).total_seconds() / 60
-            quote_fresh = quote_time.date() == today and -1 <= age <= QUOTE_MAX_AGE_MINUTES
-            close_complete = (not today_rows.empty and quote_time.date() == today
-                              and quote_time.time() >= dt.time(13, 25))
-            return {"bars": completed, "price": price, "quote_time": quote_time,
-                    "quote_fresh": quote_fresh, "close_complete": close_complete,
-                    "open": day_open, "high": day_high,
-                    "low": day_low, "volume": day_volume,
-                    "previous_close": prev_close, "source": "Yahoo Finance 0050.TW（自動調整價）",
-                    "asof": now}
-        except Exception as exc:
-            last_error = exc
-            log.warning("0050 snapshot attempt %d failed: %s", attempt + 1, exc)
-            if attempt < 2:
-                time.sleep(0.5 * (attempt + 1))
-    raise MarketDataError("0050 即時報價或日線暫時無法取得") from last_error
+    now = dt.datetime.now(TZ)
+    try:
+        quote = fetch_quote(now)
+    except Exception as exc:
+        raise MarketDataError("Google Finance 0050 報價暫時無法取得") from exc
+    daily = _cached_daily_history(yf.Ticker("0050.TW"), now)
+    return _build_market_snapshot(quote, daily, dt.datetime.now(TZ))
+
+
+def _build_market_snapshot(quote: dict, daily: pd.DataFrame, now: dt.datetime) -> dict:
+    completed = completed_bars(daily, now)
+    quote_time = quote["quote_time"]
+    age = (now - quote_time).total_seconds() / 60
+    quote_fresh = quote_time.date() == now.date() and -1 <= age <= QUOTE_MAX_AGE_MINUTES
+    # Compare the two feeds' prior-close references. A disagreement can mean
+    # a split, an ex-dividend adjustment, or a missing Yahoo session.
+    basis_matches = math.isclose(
+        quote["previous_close"], float(completed.close.iloc[-1]), rel_tol=0, abs_tol=0.011,
+    )
+    today = pd.Timestamp(now.date())
+    close_complete = (
+        now.time() >= MARKET_CLOSE
+        and quote_time.date() == now.date()
+        and quote_time.time() >= MARKET_CLOSE
+        and quote_time <= now + dt.timedelta(minutes=1)
+        and today in daily.index
+        and math.isclose(quote["price"], float(daily.at[today, "close"]), rel_tol=0, abs_tol=0.011)
+    )
+    return {
+        **quote, "bars": completed, "quote_fresh": quote_fresh, "basis_matches": basis_matches,
+        "close_complete": close_complete, "source": "Google Finance 0050:TPE｜日 K：Yahoo Finance",
+        "asof": now,
+    }
 
 
 def _levels(bars: pd.DataFrame) -> dict:
@@ -243,7 +251,8 @@ def due_report_slot(now: dt.datetime, sent: set[str]) -> tuple[int, int] | None:
 
 def chart_bytes(bars: pd.DataFrame, levels: dict | None = None,
                 signals: list[dict] | None = None,
-                result: dict | None = None) -> io.BytesIO:
+                result: dict | None = None,
+                live_snapshot: dict | None = None) -> io.BytesIO:
     fig, ax = plt.subplots(figsize=(11, 5))
     if result:
         result["curve"][["S1", "S2", "buy_hold", "monthly_dca"]].plot(ax=ax)
@@ -273,8 +282,27 @@ def chart_bytes(bars: pd.DataFrame, levels: dict | None = None,
                 position = recent.index.get_loc(stamp)
                 ax.scatter(position, float(signal["price"]), marker="v" if signal["event"] != "ENTRY" else "^",
                            color="#d62728" if signal["event"] == "ENTRY" else "#2ca02c", zorder=4)
+        if live_snapshot:
+            quote_x = len(recent)
+            quote_price = float(live_snapshot["price"])
+            is_fresh = bool(live_snapshot["quote_fresh"])
+            quote_label = "Latest quote" if is_fresh else "Delayed quote (signals paused)"
+            quote_time = live_snapshot["quote_time"].astimezone(TZ).strftime("%Y-%m-%d %H:%M")
+            quote_color = "#1565C0" if is_fresh else "#757575"
+            ax.plot([max(0, quote_x - 4), quote_x], [quote_price, quote_price],
+                    linestyle=":" if is_fresh else "--", color=quote_color,
+                    linewidth=1.4, label=f"{quote_label}: {quote_price:.2f}")
+            ax.scatter(quote_x, quote_price, marker="D", color=quote_color, zorder=5)
+            ax.set_xlim(-1, quote_x + 1)
+            ticks.append(quote_x)
+            labels = [recent.index[index].strftime("%m-%d") for index in ticks[:-1]]
+            labels.append(quote_time)
+            ax.set_xticks(ticks, labels, rotation=30)
+            ax.text(.01, .99, f"{quote_label} · {quote_time} Taipei time",
+                    transform=ax.transAxes, va="top", fontsize=8, color=quote_color)
         ax.set_ylabel("Adjusted TWD")
-        ax.set_title("0050.TW adjusted K-line — last 60 sessions")
+        title = "0050.TW adjusted K-line — 60 completed sessions"
+        ax.set_title(title + " + latest quote" if live_snapshot else title)
     ax.grid(alpha=.25)
     ax.legend(loc="best", fontsize=8)
     fig.tight_layout()
@@ -442,16 +470,20 @@ def make_report(snapshot: dict, signal: dict, *, stale_message: str | None = Non
     embed = discord.Embed(title="元大台灣50 ETF｜0050.TW",
                           colour=0xE53935 if up else 0x2E9D52,
                           timestamp=snapshot["asof"])
-    quote_status = "即時" if snapshot["quote_fresh"] else "延遲/舊資料"
+    quote_age = snapshot["asof"] - snapshot["quote_time"]
+    age_minutes = max(0, int(quote_age.total_seconds() // 60))
+    quote_status = f"報價距查詢約 {age_minutes} 分鐘"
+    if not snapshot["quote_fresh"]:
+        quote_status += "（已逾時）"
     embed.add_field(name="目前價格 / 漲跌", value=f"**{snapshot['price']:,.2f}** 元 ({change:+.2f} / {pct:+.2f}%)\n{quote_status}", inline=False)
-    embed.add_field(name="今日 O / H / L / 量", value=f"{snapshot['open']:,.2f} / {snapshot['high']:,.2f} / {snapshot['low']:,.2f} / {snapshot['volume']:,.0f}", inline=False)
+    embed.add_field(name=f"{snapshot['quote_time']:%m-%d} 開 / 高 / 低 / 量", value=f"{snapshot['open']:,.2f} / {snapshot['high']:,.2f} / {snapshot['low']:,.2f} / 約 {snapshot['volume']:,.0f}", inline=False)
     embed.add_field(name="Turtle levels（調整價）", value=(f"S1 進場 20H `{levels['s1_entry']:.2f}`｜出場 10L `{levels['s1_exit']:.2f}`\n"
                     f"S2 進場 55H `{levels['s2_entry']:.2f}`｜出場 20L `{levels['s2_exit']:.2f}`\nATR(20) `{levels['atr']:.3f}`"), inline=False)
     embed.add_field(name="範圍", value="僅提供市場條件，不追蹤使用者持倉。", inline=False)
     embed.add_field(name=f"訊號：{signal['type']}", value=signal["reason"], inline=False)
     if stale_message:
         embed.add_field(name="資料安全狀態", value=stale_message, inline=False)
-    embed.set_footer(text=f"更新 {snapshot['quote_time'].astimezone(TZ):%Y-%m-%d %H:%M:%S %Z}｜來源：{snapshot['source']}｜紅漲綠跌｜不會下單")
+    embed.set_footer(text=f"報價時間 {snapshot['quote_time'].astimezone(TZ):%Y-%m-%d %H:%M:%S}（台北）｜來源：{snapshot['source']}｜紅漲綠跌｜不會下單")
     return embed
 
 
@@ -501,11 +533,13 @@ class Turtle0050(commands.Cog):
 
     def _evaluate_live(self, snapshot: dict) -> dict:
         bars = snapshot["bars"]
-        signal = evaluate_signal(snapshot["price"], bars) if snapshot["quote_fresh"] else {
-            "type": "STALE", "system": None,
-            "price": snapshot["price"], "reason": "即時報價逾時；不產生即時訊號"}
         event = None
-        if snapshot["quote_fresh"]:
+        if not snapshot["quote_fresh"]:
+            signal = {"type": "STALE", "reason": "Google Finance 報價逾時，暫停訊號判斷"}
+        elif not snapshot["basis_matches"]:
+            signal = {"type": "PAUSED", "reason": "Google 報價與 Yahoo 日 K 的昨收基準不一致，暫停訊號判斷"}
+        else:
+            signal = evaluate_signal(snapshot["price"], bars)
             event = dedupe_condition(self.state, signal, snapshot["quote_time"].date())
         self._save()
         return {"signal": signal, "event": event}
@@ -531,9 +565,18 @@ class Turtle0050(commands.Cog):
     async def chart(self, ctx):
         try:
             snapshot = await self.get_snapshot()
+            basis_matches = snapshot["quote_fresh"] and snapshot["basis_matches"]
             image = await asyncio.to_thread(chart_bytes, snapshot["bars"], _levels(snapshot["bars"]),
-                                            self.state.get("recent_events", []))
-            await ctx.send(file=discord.File(image, filename="0050-chart.png"))
+                                            self.state.get("recent_events", []),
+                                            live_snapshot=snapshot if basis_matches else None)
+            quote_time = snapshot["quote_time"].strftime("%Y-%m-%d %H:%M:%S")
+            caption = f"Google Finance 報價 {snapshot['price']:.2f} 元（台北時間 {quote_time}）｜日 K：Yahoo Finance"
+            if not snapshot["quote_fresh"]:
+                caption += "\n報價已延遲，圖表僅顯示已完成的日 K。"
+            elif not basis_matches:
+                caption += "\n昨收基準不一致，圖表僅顯示已完成的日 K。"
+            await ctx.send(caption,
+                           file=discord.File(image, filename="0050-chart.png"))
         except Exception as exc:
             log.exception("0050 chart failed")
             await ctx.send(f"0050 圖表暫時無法產生：{exc}")
