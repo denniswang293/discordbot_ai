@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from ccpt.google_finance import parse_quote
+from ccpt.core.google_finance import parse_quote
 from ccpt.cmd.turtle_0050 import (
     MarketDataError,
     backtest,

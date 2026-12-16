@@ -25,7 +25,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 from discord.ext import commands, tasks
 
-from ccpt.google_finance import fetch_quote
+from ccpt.core.google_finance import fetch_quote
 
 log = logging.getLogger(__name__)
 TZ = ZoneInfo("Asia/Taipei")

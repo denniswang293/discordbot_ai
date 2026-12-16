@@ -10,10 +10,10 @@ import datetime
 import urllib.request as req
 from dotenv import load_dotenv
 from typing import Optional 
-from ccpt.chat import ChatMemory, fallback_reply, local_reply, ollama_reply
-from ccpt.chat_context import reply_context, reply_parent
-from ccpt.chat_guard import PromptDisclosureBlocked
-from ccpt.chat_log import format_chat_log
+from ccpt.core.chat import ChatMemory, fallback_reply, local_reply, ollama_reply
+from ccpt.core.chat_context import reply_context, reply_parent
+from ccpt.core.chat_guard import PromptDisclosureBlocked
+from ccpt.core.chat_log import format_chat_log
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 JSON_DIR = PROJECT_ROOT / "data" / "json"
