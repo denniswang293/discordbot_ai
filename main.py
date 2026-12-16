@@ -11,6 +11,7 @@ import urllib.request as req
 from dotenv import load_dotenv
 from typing import Optional 
 from ccpt.chat import ChatMemory, fallback_reply, local_reply, ollama_reply
+from ccpt.chat_context import reply_context, reply_parent
 from ccpt.chat_guard import PromptDisclosureBlocked
 from ccpt.chat_log import format_chat_log
 
@@ -245,10 +246,10 @@ async def handle_chat(message: discord.Message) -> bool:
         return False
     tags = (f"<@{me.id}>", f"<@!{me.id}>")
     mentioned = me in message.mentions and any(tag in message.content for tag in tags)
-    referenced = getattr(message.reference, "resolved", None)
-    is_reply = message.type == discord.MessageType.reply and getattr(referenced, "author", None) == me
+    referenced = await reply_parent(message)
+    is_reply = referenced is not None and referenced.author.id == me.id
     if not (mentioned or is_reply):
-        return False
+        return await maybe_random_chat(message, referenced)
 
     # Consume repeated pings here so they cannot also trigger the channel echo.
     user_id = message.author.id
@@ -268,9 +269,10 @@ async def handle_chat(message: discord.Message) -> bool:
         else:
             answer = local_reply(text)
             if answer is None and CHAT_AI_ENABLED:
+                quotes = await reply_context(message, referenced, me.id)
                 history = chat_memory.history(key)
                 try:
-                    answer = await ollama_reply(OLLAMA_MODEL, history, text)
+                    answer = await ollama_reply(OLLAMA_MODEL, history, text, quotes=quotes)
                 except PromptDisclosureBlocked:
                     answer = "這是本喵的秘密，才不告訴你喵！"
                 else:
@@ -291,7 +293,7 @@ async def handle_chat(message: discord.Message) -> bool:
     return True
 
 
-async def maybe_random_chat(message: discord.Message) -> bool:
+async def maybe_random_chat(message: discord.Message, referenced: discord.Message | None = None) -> bool:
     if (
         not CHAT_AI_ENABLED
         or message.guild is None
@@ -315,10 +317,11 @@ async def maybe_random_chat(message: discord.Message) -> bool:
     try:
         answer = local_reply(text)
         if answer is None:
+            quotes = await reply_context(message, referenced, bot.user.id)
             history = chat_memory.history(key)
             cue = f"請像群組聊天一樣自然接話，簡短回應即可。使用者說：{text}"
             try:
-                answer = await ollama_reply(OLLAMA_MODEL, history, cue)
+                answer = await ollama_reply(OLLAMA_MODEL, history, cue, quotes=quotes)
             except PromptDisclosureBlocked:
                 # Skip unsolicited replies, including the duplicate-message echo.
                 return True
@@ -339,9 +342,6 @@ async def on_message(message):
         return
 
     if await handle_chat(message):
-        return
-
-    if await maybe_random_chat(message):
         return
 
     if message.content:
