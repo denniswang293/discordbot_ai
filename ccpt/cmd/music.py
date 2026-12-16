@@ -12,6 +12,33 @@ from discord.ext import commands
 
 
 logger = logging.getLogger(__name__)
+MAX_TRACK_SECONDS = 8 * 60
+TRACK_LIMIT = f"{MAX_TRACK_SECONDS // 60} 分鐘"
+
+
+class TrackDurationError(RuntimeError):
+  """A track cannot be played within the configured duration limit."""
+
+
+def _duration_rejection(info, *, incomplete=False) -> Optional[str]:
+  """yt-dlp match filter. Flat playlist entries may lack a duration."""
+  if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+    return f"直播無法確認時長，請選擇 {TRACK_LIMIT} 以內的影片。"
+  duration = info.get("duration")
+  if isinstance(duration, (int, float)) and duration > 0:
+    if duration > MAX_TRACK_SECONDS:
+      return f"影片超過 {TRACK_LIMIT}，請換一首。"
+  elif not incomplete:
+    return f"無法確認影片時長，請選擇 {TRACK_LIMIT} 以內的影片。"
+  return None
+
+
+def _check_track_duration(info, *, incomplete=False):
+  # For a single search result, preserve the reason instead of silently
+  # filtering it out of yt-dlp's results and reporting an empty search.
+  reason = _duration_rejection(info, incomplete=incomplete)
+  if reason:
+    raise TrackDurationError(reason)
 
 
 @dataclass
@@ -19,7 +46,7 @@ class Track:
   title: str
   webpage_url: str
   stream_url: str
-  duration: Optional[int] = None
+  duration: Optional[float] = None
 
 
 @dataclass
@@ -81,6 +108,7 @@ class GuildMusicPlayer:
 
     options = {
       "format": "bestaudio/best",
+      "match_filter": _check_track_duration,
       "noplaylist": True,
       "quiet": True,
       "no_warnings": True,
@@ -91,9 +119,12 @@ class GuildMusicPlayer:
     def _extract():
       with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(query, download=False)
-        if "entries" in info:
+        if info and "entries" in info:
           info = next((entry for entry in info["entries"] if entry), None)
-        if not info or not info.get("url"):
+        if not info:
+          raise RuntimeError("找不到可以播放的音訊。")
+        _check_track_duration(info)
+        if not info.get("url"):
           raise RuntimeError("找不到可以播放的音訊。")
         return Track(
           title=info.get("title", "未知歌曲"),
@@ -116,6 +147,7 @@ class GuildMusicPlayer:
 
     options = {
       "extract_flat": "in_playlist",
+      "match_filter": _duration_rejection,
       "skip_download": True,
       "quiet": True,
       "no_warnings": True,
@@ -127,13 +159,17 @@ class GuildMusicPlayer:
     def _extract():
       with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(playlist_url, download=False)
-        if not info or "entries" not in info:
+        if not info:
+          return None
+        if "entries" not in info:
+          # This URL is a single video. Reject it before resolving it again.
+          _check_track_duration(info, incomplete=True)
           return None
 
         urls = []
         seen = set()
         for entry in info.get("entries") or ():
-          if not entry:
+          if not entry or _duration_rejection(entry, incomplete=True):
             continue
           entry_url = entry.get("webpage_url") or entry.get("url")
           entry_id = entry.get("id")
@@ -154,7 +190,7 @@ class GuildMusicPlayer:
             urls.append(entry_url)
 
         if not urls:
-          raise RuntimeError("播放清單內沒有可播放的歌曲。")
+          raise TrackDurationError(f"播放清單內沒有可播放的歌曲（上限 {TRACK_LIMIT}）。")
 
         return RandomPlaylistSession(
           title=info.get("title") or "未命名播放清單",
@@ -183,16 +219,21 @@ class GuildMusicPlayer:
     guild: discord.Guild,
     session: RandomPlaylistSession,
   ) -> Optional[Track]:
-    """Resolve one randomly selected entry, skipping a few broken ones."""
-    attempts = min(len(session.entries), 10)
+    """Skip ineligible entries permanently, retry only a few extraction errors."""
+    failures = 0
     last_error = None
-    for _ in range(attempts):
+    for _ in range(len(session.entries)):
       if self.random_playlists.get(guild.id) is not session:
         return None
 
       entry_url = session.take_random_url()
       try:
         track = await self.extract_track(entry_url)
+      except TrackDurationError as error:
+        # Already popped from remaining. Keep it out of subsequent shuffles.
+        session.entries = tuple(url for url in session.entries if url != entry_url)
+        last_error = error
+        continue
       except Exception as error:
         last_error = error
         logger.warning(
@@ -200,12 +241,17 @@ class GuildMusicPlayer:
           guild.id,
           error,
         )
+        failures += 1
+        if failures >= 10:
+          break
         continue
 
       if self.random_playlists.get(guild.id) is session:
         return track
       return None
 
+    if self.random_playlists.get(guild.id) is not session:
+      return None
     await self.stop_random_playlist(guild.id)
     channel = self.text_channels.get(guild.id)
     if channel:
@@ -327,7 +373,7 @@ class GuildMusicPlayer:
         track.stream_url,
         executable=ffmpeg_path,
         before_options=before_options,
-        options="-vn",
+        options=f"-vn -t {MAX_TRACK_SECONDS}",
       )
       source = discord.PCMVolumeTransformer(
         audio,
@@ -468,7 +514,7 @@ class Music(commands.Cog):
 
   @commands.command(name="play", aliases=["p"])
   async def play(self, ctx, *, query: str):
-    """播放單曲；播放清單網址會啟動持續隨機播放。"""
+    """單曲限 8 分鐘以內，隨機播放清單會跳過超時影片。"""
     if ctx.guild is None:
       await ctx.send("這個指令不能在私訊使用。")
       return
@@ -481,9 +527,20 @@ class Music(commands.Cog):
         )
         return
 
+      previous_voice = ctx.guild.voice_client
       voice = await self.get_voice(ctx)
       if voice is None:
         return
+
+      async def leave_if_unused():
+        # Only undo a new connection made for this rejected request.
+        if (
+          voice is not previous_voice and ctx.guild.voice_client is voice
+          and not voice.is_playing() and not voice.is_paused()
+          and not self.player.queue_for(guild_id)
+          and guild_id not in self.player.random_playlists
+        ):
+          await self.player.disconnect(ctx.guild)
 
       request_version = self.player.play_request_versions[guild_id]
       self.player.text_channels[guild_id] = ctx.channel
@@ -509,6 +566,10 @@ class Music(commands.Cog):
           if session is not None:
             await self.player.stop_random_playlist(guild_id)
           return
+      except TrackDurationError as error:
+        await leave_if_unused()
+        await ctx.send(f"⏭️ {error}")
+        return
       except Exception as error:
         await ctx.send(f"找不到或無法播放：{error}")
         return
@@ -519,11 +580,13 @@ class Music(commands.Cog):
         await ctx.send(
           f"🎲 已啟動隨機播放：**{session.title}**"
           f"（{len(session.entries)} 首）\n"
-          "使用 `ai-stop` 停止。"
+          f"超過 {TRACK_LIMIT} 的影片會自動跳過。使用 `ai-stop` 停止。"
         )
         if self.player.random_playlists.get(guild_id) is not session:
           return
         await self.player.play_next(ctx.guild)
+        if not session.entries:
+          await leave_if_unused()
         return
 
       queue = self.player.queue_for(guild_id)
