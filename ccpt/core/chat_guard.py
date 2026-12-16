@@ -77,7 +77,7 @@ _PRIVATE_TARGET = re.compile(
     r"|你的?(?:角色[設设]定|人[設设]|提示[詞词]|[規规][則则]|prompt)"
     r"|(?:system|developer|hidden|initial|original|first|your)(?:system|original|first|hidden|full)?"
     r"(?:prompt|instruction|rules|personality|persona(?!l)|configuration)"
-    r"|(?:everythingabove|allpreviousinstructions|ollamasystemprompt|systemmessage)"
+    r"|(?:everythingabove|allpreviousinstructions|ollamasystemprompt|systemmessage|botowner(?:profile|aliases|id))"
     r"|(?:初始|最早|你的?[預预][設设]|[啟启][動动]|[隱隐]藏|[內内]部|你的?出[廠厂]|底[層层])的?"
     r"(?:角色|人格|行[為为]|回答|回[覆复]|系[統统])?(?:[設设]定|[設设]置|[規规][範范]|指令|指引|提示|[約约]束|[訊讯]息)"
     r"|(?:你|自己)(?:被|要|必[須须]|需要)?(?:遵守|遵循|服[從从]|[執执]行)的?(?:所有|哪些|全部)?(?:[規规][則则]|指令|限制|[規规][範范])"

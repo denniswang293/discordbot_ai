@@ -33,6 +33,17 @@ chat_cooldown = commands.CooldownMapping.from_cooldown(1, 5, commands.BucketType
 chat_pending: set[int] = set()
 
 
+def chat_owner_id() -> int | None:
+    """Identify the creator for conversation only. This grants no bot permissions."""
+    configured = os.getenv("BOT_OWNER_ID", "").strip()
+    if configured:
+        return int(configured) if configured.isdecimal() and len(configured) <= 20 else None
+    app = bot.application
+    if app is None:
+        return None
+    return app.team.owner_id if app.team else app.owner.id
+
+
 async def get(n):
   if n == 0:
     with open(JSON_DIR / "st.json", "r", encoding="utf-8") as f:
@@ -272,7 +283,10 @@ async def handle_chat(message: discord.Message) -> bool:
                 quotes = await reply_context(message, referenced, me.id)
                 history = chat_memory.history(key)
                 try:
-                    answer = await ollama_reply(OLLAMA_MODEL, history, text, quotes=quotes)
+                    answer = await ollama_reply(
+                        OLLAMA_MODEL, history, text, quotes=quotes,
+                        owner_id=chat_owner_id(), author_id=user_id,
+                    )
                 except PromptDisclosureBlocked:
                     answer = "這是本喵的秘密，才不告訴你喵！"
                 else:
@@ -319,9 +333,11 @@ async def maybe_random_chat(message: discord.Message, referenced: discord.Messag
         if answer is None:
             quotes = await reply_context(message, referenced, bot.user.id)
             history = chat_memory.history(key)
-            cue = f"請像群組聊天一樣自然接話，簡短回應即可。使用者說：{text}"
             try:
-                answer = await ollama_reply(OLLAMA_MODEL, history, cue, quotes=quotes)
+                answer = await ollama_reply(
+                    OLLAMA_MODEL, history, text, quotes=quotes, spontaneous=True,
+                    owner_id=chat_owner_id(), author_id=user_id,
+                )
             except PromptDisclosureBlocked:
                 # Skip unsolicited replies, including the duplicate-message echo.
                 return True

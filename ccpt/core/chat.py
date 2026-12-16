@@ -11,6 +11,7 @@ import time
 import aiohttp
 
 from .chat_guard import CHAT_BOUNDARY, check_answer, check_question
+from .chat_owner import owner_context
 
 
 _replies_cache: dict[str, tuple[str, ...]] | None = None
@@ -115,11 +116,16 @@ _REPLY_GUIDANCE = (
 
 
 async def ollama_reply(model: str, history: list[dict[str, str]], question: str,
-                       *, quotes: list[dict[str, str]] | None = None) -> str | None:
+                       *, quotes: list[dict[str, str]] | None = None,
+                       owner_id: int | None = None, author_id: int | None = None,
+                       spontaneous: bool = False) -> str | None:
     """Get a short reply from the local Ollama chat service."""
     check_question(question, history)
     persona = os.getenv("OLLAMA_SYSTEM_PROMPT", "")
     system_prompt = f"{persona}\n\n{CHAT_BOUNDARY}" if persona.strip() else CHAT_BOUNDARY
+    if spontaneous:
+        system_prompt += "\n請像群組聊天一樣自然接話，簡短回應即可。"
+    owner = owner_context(question, history, quotes, owner_id=owner_id, author_id=author_id)
     if quotes:
         # Keep untrusted Discord text in user content and out of stored history.
         checked = list(history)
@@ -133,7 +139,8 @@ async def ollama_reply(model: str, history: list[dict[str, str]], question: str,
         if (len(quotes) == 2 and len(history) >= 2
                 and [m["content"] for m in history[-2:]] == [q["原文"] for q in quotes]):
             history = history[:-2]
-    messages = [{"role": "system", "content": system_prompt}]
+    # Public owner facts may be repeated. Keep the private instruction checks separate.
+    messages = [{"role": "system", "content": system_prompt + ("\n" + owner if owner else "")}]
     messages.extend(history)
     messages.append({"role": "user", "content": question})
     payload = {
