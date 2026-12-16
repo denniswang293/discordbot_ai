@@ -11,7 +11,7 @@ import time
 import aiohttp
 
 from .chat_guard import CHAT_BOUNDARY, check_answer, check_question
-from .chat_owner import owner_context
+from .chat_owner import owner_context, render_owner_mentions
 
 
 _replies_cache: dict[str, tuple[str, ...]] | None = None
@@ -126,6 +126,8 @@ async def ollama_reply(model: str, history: list[dict[str, str]], question: str,
     if spontaneous:
         system_prompt += "\n請像群組聊天一樣自然接話，簡短回應即可。"
     owner = owner_context(question, history, quotes, owner_id=owner_id, author_id=author_id)
+    model_history = [dict(message, content=render_owner_mentions(message["content"], owner_id))
+                     for message in history]
     if quotes:
         # Keep untrusted Discord text in user content and out of stored history.
         checked = list(history)
@@ -134,14 +136,17 @@ async def ollama_reply(model: str, history: list[dict[str, str]], question: str,
             checked.append({"role": "user", "content": quote["原文"]})
         check_question(question, checked)
         system_prompt += "\n" + _REPLY_GUIDANCE
-        question = json.dumps({"引用": quotes, "目前問題": question}, ensure_ascii=False)
+        rendered_quotes = [dict(quote, 原文=render_owner_mentions(quote["原文"], owner_id)) for quote in quotes]
+        question = json.dumps({"引用": rendered_quotes, "目前問題": render_owner_mentions(question, owner_id)}, ensure_ascii=False)
         # Don't repeat the same exchange in both history and the reply context.
         if (len(quotes) == 2 and len(history) >= 2
                 and [m["content"] for m in history[-2:]] == [q["原文"] for q in quotes]):
-            history = history[:-2]
+            model_history = model_history[:-2]
+    else:
+        question = render_owner_mentions(question, owner_id)
     # Public owner facts may be repeated. Keep the private instruction checks separate.
     messages = [{"role": "system", "content": system_prompt + ("\n" + owner if owner else "")}]
-    messages.extend(history)
+    messages.extend(model_history)
     messages.append({"role": "user", "content": question})
     payload = {
         "model": model,

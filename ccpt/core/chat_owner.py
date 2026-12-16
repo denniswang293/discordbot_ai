@@ -30,12 +30,25 @@ def _normalize(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold().replace("妳", "你").strip()
 
 
+def _owner_aliases() -> list[str]:
+    return [name.strip() for name in re.split(r"[,，、\n]", os.getenv("BOT_OWNER_ALIASES", "")) if name.strip()]
+
+
+def render_owner_mentions(text: str, owner_id: int | None) -> str:
+    """Explain exact owner mentions to the model without changing source content."""
+    if owner_id is None:
+        return text
+    names = _owner_aliases()
+    label = f"{names[0]}（你的主人兼創作者）" if names else "你的主人"
+    return re.sub(rf"<@!?{owner_id}>", lambda _: label, text)
+
+
 def _named(text: str, owner_id: int | None) -> bool:
     if _ABOUT_OWNER.search(text):
         return True
     if owner_id and re.search(rf"<@!?{owner_id}>", text):
         return True
-    for alias in re.split(r"[,，、\n]", os.getenv("BOT_OWNER_ALIASES", "")):
+    for alias in _owner_aliases():
         alias = _normalize(alias)
         if alias and re.search(r"(?<![a-z0-9_])" + re.escape(alias) + r"(?![a-z0-9_])", text):
             return True
